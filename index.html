@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Rebelles VS Royalistes</title>
+<style>
+  :root{--bg:#0b1220;--panel:#0f1724;--accent:#caa52b;--muted:#94a3b8}
+  body{margin:0;font-family:Inter,Segoe UI,Arial;background:linear-gradient(180deg,var(--bg),#071021);color:#e6eef8}
+  #app{display:grid;grid-template-columns:320px 1fr;height:100vh}
+  .panel{background:rgba(255,255,255,0.03);padding:12px;border-radius:10px;margin:12px;box-shadow:0 6px 18px rgba(0,0,0,0.5)}
+  header{display:flex;align-items:center;gap:10px}
+  h1{font-size:18px;margin:0}
+  button{background:transparent;border:1px solid rgba(255,255,255,0.06);padding:8px 10px;border-radius:8px;color:inherit;cursor:pointer}
+  input,select{width:100%;padding:8px;border-radius:8px;border:1px solid rgba(255,255,255,0.06);background:transparent;color:inherit}
+  #mapCanvas{background-image: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(0,0,0,0.1));border-radius:10px;margin:12px;height:calc(100vh - 48px - 48px);display:block}
+  .small{font-size:13px;color:var(--muted)}
+  #chat{height:220px;overflow:auto;background:rgba(0,0,0,0.15);padding:8px;border-radius:8px}
+  #playersList{max-height:240px;overflow:auto}
+  .playerItem{display:flex;justify-content:space-between;padding:6px;border-radius:6px}
+  .status-dead{opacity:0.5;text-decoration:line-through}
+  #controls{display:flex;gap:8px;align-items:center;margin-top:8px}
+  #lobbyActions{display:flex;gap:8px}
+  .role-badge{padding:2px 6px;border-radius:6px;background:rgba(0,0,0,0.25);font-size:12px}
+  footer{position:fixed;left:50%;transform:translateX(-50%);bottom:8px;color:var(--muted);font-size:12px}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside class="panel">
+    <header><h1>Rebelles VS Royalistes</h1></header>
+    <div id="lobby">
+      <p class="small">Crée ou rejoins une partie. Le jeu requiert entre 8 et 15 joueurs. Chaque partie contient un <strong>Roi</strong> (royaliste).</p>
+      <label>Ton pseudo<input id="nick" placeholder="Pseudo" /></label>
+      <label>Créer une partie<button id="createBtn">Créer</button></label>
+      <label>Code de la partie<input id="roomInput" placeholder="Code (ex: ABC123)" /></label>
+      <div id="lobbyActions"><button id="joinBtn">Rejoindre</button><button id="leaveBtn">Quitter</button></div>
+      <hr />
+      <div id="roomInfo"></div>
+      <h3>Joueurs</h3>
+      <div id="playersList"></div>
+      <div style="margin-top:8px;">Minimum 8, Maximum 15<br/>Rebelles max:5 — Royalistes max:10</div>
+      <div id="lobbyStart" style="margin-top:8px"></div>
+      <hr />
+      <h3>Chat</h3>
+      <div id="chat"></div>
+      <div style="display:flex;gap:8px;margin-top:8px"><input id="chatInput" placeholder="Message..." /><button id="sendChat">Envoyer</button></div>
+    </div>
+    <div id="settings" style="margin-top:12px">
+      <h3>Contrôles</h3>
+      <div class="small">Déplacement: ZQSD ou flèches — Discuter: Entrée — Tuer (si rôle): K — Signaler corps: R — Réunion: bouton "Réunion"</div>
+    </div>
+  </aside>
+
+  <main>
+    <canvas id="mapCanvas"></canvas>
+    <div style="position:absolute;right:20px;top:20px;z-index:10">
+      <div class="panel" id="gamePanel" style="width:320px">
+        <div style="display:flex;justify-content:space-between;align-items:center"><strong id="playerRole">—</strong><button id="meetBtn">Réunion</button></div>
+        <div style="margin-top:8px" id="gameState">État: Lobby</div>
+        <div id="actionHint" class="small"></div>
+        <hr />
+        <div id="votePanel"></div>
+      </div>
+    </div>
+  </main>
+</div>
+<footer>Prototype — Ouvre plusieurs onglets pour tester (ils communiqueront via BroadcastChannel).</footer>
+
+<script>
+// Prototype en single-file. Multijoueur simulé via BroadcastChannel (fonctionne entre onglets du même navigateur).
+// Règles implémentées (simplifiées):
+// - Création / Rejoindre avec code. - Lobby: min 8 max 15. - Equipes cachées. - 1 Roi obligatoire dans royalistes.
+// - Roles: chaque joueur reçoit un role (ex: Chef, Assassin, Soigneur, Roi...) avec certaines capacités.
+// - Phase d'exploration: déplacement et chat.
+// - KILL: seuls certains roles peuvent tuer (touche K). Mise en condition: proche d'un joueur et cooldown.
+// - Quand un corps est signalé (R), réunion => phase de vote comme Among Us. Majority ejecte.
+// NOTE: Ce prototype ne persiste pas sur plusieurs appareils ni sur réseau externe.
+
+const canvas = document.getElementById('mapCanvas');
+const ctx = canvas.getContext('2d');
+let W, H;
+function resize(){W=canvas.width=window.innerWidth-360;H=canvas.height=window.innerHeight-48-48}
+window.addEventListener('resize',resize);resize();
+
+// Utilities
+function randId(len=6){const chars='ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';let s='';for(let i=0;i<len;i++)s+=chars[Math.floor(Math.random()*chars.length)];return s}
+function uuid(){return Math.random().toString(36).slice(2,9)}
+
+// Game data structures
+let local = {
+  id: uuid(),
+  nick: '',
+  room: null,
+  role: null,
+  team: null,
+  x: 100+Math.random()*400,
+  y: 100+Math.random()*200,
+  alive: true,
+  kills:0,
+  canKill:true,
+}
+
+const rolesCatalog = [
+  {id:'roi',name:'Roi',team:'royaliste',canKill:false,desc:'Cible principale des rebelles. Doit survivre.'},
+  {id:'assassin',name:'Assassin',team:null,canKill:true,desc:'Peut tuer un joueur proche (1 kill cooldown).'},
+  {id:'capitaine',name:'Capitaine',team:null,canKill:false,desc:'Leadership, pas de kill mais influence.'},
+  {id:'espion',name:'Espion',team:null,canKill:true,desc:'Peut tuer mais discret.'},
+  {id:'soigneur',name:'Soigneur',team:null,canKill:false,desc:'Peut soigner (pas implémenté)'}
+];
+
+// Lobby & room management using localStorage + BroadcastChannel per room
+function roomChannelName(code){return 'rebroy_'+code}
+
+function createRoom(code,ownerNick){
+  const roomKey = 'room_'+code;
+  const room = {
+    code,owner:local.id,players:{},state:'lobby',created:Date.now()
+  };
+  localStorage.setItem(roomKey,JSON.stringify(room));
+  return room;
+}
+
+function loadRoom(code){const r = localStorage.getItem('room_'+code);return r?JSON.parse(r):null}
+
+let bc = null;
+let roomState = null;
+
+function openChannel(code){ if(bc){try{bc.close()}catch(e){}} bc = new BroadcastChannel(roomChannelName(code)); bc.onmessage = handleMessage }
+
+function sendRoomMessage(type,data){ if(!local.room) return; bc.postMessage({from:local.id,type,data}) }
+
+function handleMessage(e){ const msg = e.data; if(!msg) return; if(msg.type==='syncRequest' && local.id===roomState?.owner){ // owner responds with full state
+    sendRoomMessage('syncResponse',roomState);
+  }
+  if(msg.type==='syncResponse' && !roomState){ roomState = msg.data; renderRoom(); }
+  if(msg.type==='join'){ // someone joined
+    roomState.players[msg.data.id]=msg.data; renderRoom(); }
+  if(msg.type==='leave'){ delete roomState.players[msg.data.id]; renderRoom(); }
+  if(msg.type==='chat'){ appendChat(msg.data.nick,msg.data.text); }
+  if(msg.type==='move'){ if(roomState?.players[msg.data.id]){roomState.players[msg.data.id].x=msg.data.x;roomState.players[msg.data.id].y=msg.data.y;} }
+  if(msg.type==='start'){ roomState.state='playing'; roomState.phase='explore'; renderRoom(); }
+  if(msg.type==='kill'){ // apply kill on target
+    const tgt = roomState.players[msg.data.target]; if(tgt){tgt.alive=false; appendChat('Système', msg.data.byNick+' a tué '+tgt.nick); roomState.lastBody={x:tgt.x,y:tgt.y,id:msg.data.target}; renderRoom(); }
+  }
+  if(msg.type==='report'){ roomState.phase='discussion'; roomState.reported=msg.data; roomState.votes={}; renderRoom(); }
+  if(msg.type==='vote'){ roomState.votes[msg.data.voter]=msg.data.vote; renderRoom(); }
+  if(msg.type==='eject'){ const pid=msg.data; if(pid && roomState.players[pid]){ roomState.players[pid].alive=false; appendChat('Système', roomState.players[pid].nick+' a été expulsé.'); roomState.phase='explore'; renderRoom(); }}
+}
+
+// UI bindings
+const nickInput = document.getElementById('nick');
+const createBtn = document.getElementById('createBtn');
+const joinBtn = document.getElementById('joinBtn');
+const leaveBtn = document.getElementById('leaveBtn');
+const roomInput = document.getElementById('roomInput');
+const roomInfo = document.getElementById('roomInfo');
+const playersList = document.getElementById('playersList');
+const chatEl = document.getElementById('chat');
+const chatInput = document.getElementById('chatInput');
+const sendChatBtn = document.getElementById('sendChat');
+const lobbyStart = document.getElementById('lobbyStart');
+const playerRoleEl = document.getElementById('playerRole');
+const gameStateEl = document.getElementById('gameState');
+const actionHint = document.getElementById('actionHint');
+const meetBtn = document.getElementById('meetBtn');
+const votePanel = document.getElementById('votePanel');
+
+createBtn.onclick = ()=>{
+  const nick = nickInput.value.trim() || ('Joueur'+Math.floor(Math.random()*1000)); nickInput.value = nick; local.nick = nick;
+  const code = roomInput.value.trim().toUpperCase() || randId(6);
+  if(loadRoom(code)){ alert('Code déjà utilisé, choisis-en un autre.'); return; }
+  const room = createRoom(code,local.nick);
+  joinRoom(code,true);
+}
+
+joinBtn.onclick = ()=>{ const nick = nickInput.value.trim() || ('J'+Math.floor(Math.random()*1000)); local.nick = nick; const code = roomInput.value.trim().toUpperCase(); if(!code){alert('Entre un code!');return;} joinRoom(code,false); }
+leaveBtn.onclick = ()=>{ leaveRoom(); }
+
+function joinRoom(code,isOwner){ const existing = loadRoom(code); if(!existing && !isOwner){ alert('Partie inconnue'); return;} roomState = existing || {code,owner:local.id,players:{},state:'lobby'}; local.room = code; openChannel(code); // announce join
+  // assign a role later when owner starts
+  roomState.players[local.id] = {...local,nick:local.nick};
+  local.room = code;
+  renderRoom();
+  sendRoomMessage('join',{id:local.id,nick:local.nick,x:local.x,y:local.y,alive:true});
+  // request sync if not owner
+  if(!isOwner) sendRoomMessage('syncRequest',{});
+}
+
+function leaveRoom(){ if(!local.room) return; sendRoomMessage('leave',{id:local.id}); const key='room_'+local.room; // not deleting room from storage here
+  roomState && delete roomState.players[local.id]; local.room=null; roomState=null; if(bc){bc.close();bc=null;} renderRoom(); }
+
+sendChatBtn.onclick = ()=>{ const text=chatInput.value.trim(); if(!text) return; appendChat(local.nick,text); sendRoomMessage('chat',{nick:local.nick,text}); chatInput.value=''; }
+function appendChat(name,text){ const d=document.createElement('div'); d.innerHTML='<strong>'+escapeHtml(name)+':</strong> '+escapeHtml(text); chatEl.appendChild(d); chatEl.scrollTop=chatEl.scrollHeight }
+function escapeHtml(t){return t.replace(/&/g,'&amp;').replace(/</g,'&lt;')}
+
+function renderRoom(){ // update UI list
+  playersList.innerHTML=''; if(!roomState) { roomInfo.innerText='Pas dans une partie.'; lobbyStart.innerHTML=''; return; }
+  roomInfo.innerHTML='Code: <strong>'+roomState.code+'</strong> — État: '+roomState.state;
+  for(const pid in roomState.players){ const p = roomState.players[pid]; const el=document.createElement('div'); el.className='playerItem'; el.innerHTML='<div>'+escapeHtml(p.nick)+'</div><div class="small">'+(p.alive?'<span>alive</span>':'<span class="status-dead">mort</span>')+'</div>'; playersList.appendChild(el); }
+  // show start button if owner
+  if(local.id===roomState.owner && roomState.state==='lobby'){
+    lobbyStart.innerHTML = '<button id="startGameBtn">Démarrer la partie</button>';
+    document.getElementById('startGameBtn').onclick = ()=>{ if(Object.keys(roomState.players).length<8){alert('Il faut au moins 8 joueurs.');return;} if(Object.keys(roomState.players).length>15){alert('Limite 15 joueurs.');return;} // ensure a king exists in royalistes when assigning roles
+      assignRolesAndStart(); sendRoomMessage('start',{});
+    };
+  } else lobbyStart.innerHTML='';
+  // update in-game panel
+  if(roomState.state==='playing') gameStateEl.innerText='État: En jeu — Phase: '+(roomState.phase||'explore')
+  else gameStateEl.innerText='État: Lobby'
+}
+
+function assignRolesAndStart(){ // simple role assignment: must have 1 roi in royalistes
+  const pids = Object.keys(roomState.players);
+  // pick king
+  const kingId = pids[Math.floor(Math.random()*pids.length)];
+  for(const id of pids){ roomState.players[id].alive=true; roomState.players[id].x=100+Math.random()*(W-200); roomState.players[id].y=100+Math.random()*(H-200); }
+  roomState.players[kingId].role='roi'; roomState.players[kingId].team='royaliste';
+  // fill others: assign teams so that rebels up to 5 and royalists up to 10 and total count maintained
+  let remaining = pids.filter(id=>id!==kingId);
+  // choose rebel count (at least 1, at most 5 and at most remaining)
+  let rebelCount = Math.min(5, Math.max(1, Math.floor(Math.random()*Math.min(5,remaining.length))));
+  // randomly pick rebelCount players
+  shuffleArray(remaining);
+  const rebels = remaining.slice(0,rebelCount); const royalists = remaining.slice(rebelCount);
+  for(const id of rebels){ roomState.players[id].team='rebelle'; roomState.players[id].role = (Math.random()<0.5)?'assassin':'espion'; }
+  for(const id of royalists){ roomState.players[id].team='royaliste'; roomState.players[id].role = Math.random()<0.2?'capitaine':'capitaine'; }
+  // port role names
+  // notify everyone of assignment privately via messages (local simulation: we'll store role client-side only)
+  // For this prototype we store role into roomState but each client reads only their own role
+  // Broadcast full state
+  sendRoomMessage('syncResponse',roomState);
+}
+
+function shuffleArray(a){ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]] } }
+
+// Movement & render loop
+const keys = {};
+window.addEventListener('keydown',e=>{ keys[e.key.toLowerCase()]=true; if(e.key==='Enter'){ if(document.activeElement===chatInput){ sendChatBtn.click(); } } });
+window.addEventListener('keyup',e=>{ keys[e.key.toLowerCase()]=false; });
+
+function gameLoop(){ // update local movement
+  if(local.room && roomState && roomState.state==='playing' && local.alive){ const speed=2.2; if(keys['z']||keys['arrowup']) local.y-=speed; if(keys['s']||keys['arrowdown']) local.y+=speed; if(keys['q']||keys['arrowleft']) local.x-=speed; if(keys['d']||keys['arrowright']) local.x+=speed; // clamp
+    local.x=Math.max(20,Math.min(W-20,local.x)); local.y=Math.max(20,Math.min(H-20,local.y)); sendRoomMessage('move',{id:local.id,x:local.x,y:local.y}); }
+  renderCanvas(); requestAnimationFrame(gameLoop);
+}
+requestAnimationFrame(gameLoop);
+
+function renderCanvas(){ ctx.clearRect(0,0,W,H);
+  // simple royal-themed map background
+  // draw a castle area
+  ctx.fillStyle='rgba(200,165,43,0.06)'; ctx.fillRect(W*0.15,H*0.1,W*0.7,H*0.25);
+  ctx.fillStyle='rgba(80,80,100,0.06)'; ctx.fillRect(W*0.05,H*0.5,W*0.9,H*0.4);
+  // draw players from roomState
+  if(roomState){ for(const pid in roomState.players){ const p=roomState.players[pid]; const isLocal = pid===local.id; const alive = p.alive; // show dead bodies as X
+      if(!alive){ ctx.fillStyle='rgba(180,30,30,0.7)'; ctx.beginPath(); ctx.arc(p.x,p.y,10,0,Math.PI*2); ctx.fill(); ctx.fillStyle='white'; ctx.fillText('☠',p.x-6,p.y+4); continue; }
+      ctx.beginPath(); ctx.arc(p.x,p.y,12,0,Math.PI*2); ctx.fillStyle = isLocal? 'rgba(60,150,255,0.9)' : 'rgba(180,180,220,0.9)'; ctx.fill(); ctx.fillStyle='white'; ctx.fillText(p.nick, p.x-ctx.measureText(p.nick).width/2, p.y-18);
+    }
+  }
+  // draw local actions/hint
+  actionHint.innerText = local.room ? (local.alive? 'Déplace-toi et discute — Appuie sur K pour tuer si ton rôle le permet.' : 'Tu es mort, observe et vote.') : 'Rejoins une partie ou en crée une.';
+}
+
+// Kill mechanic: press 'k' to attempt kill on nearest player if role allows
+window.addEventListener('keydown',e=>{ if(e.key.toLowerCase()==='k'){ attemptKill(); } if(e.key.toLowerCase()==='r'){ reportBody(); } });
+
+function attemptKill(){ if(!local.room || !roomState || !local.alive) return; // check role
+  // determine local role
+  const localPlayer = roomState.players[local.id]; if(!localPlayer) return;
+  const roleId = localPlayer.role; const role = rolesCatalog.find(r=>r.id===roleId) || rolesCatalog.find(r=>r.id==='assassin'); if(!role.canKill){ appendChat('Système','Ton rôle ne permet pas de tuer.'); return; }
+  // find nearest alive within distance
+  let nearest = null; let dmin = 9999;
+  for(const pid in roomState.players){ if(pid===local.id) continue; const p = roomState.players[pid]; if(!p.alive) continue; const dx = p.x-localPlayer.x, dy = p.y-localPlayer.y; const d = Math.hypot(dx,dy); if(d<dmin){dmin=d;nearest={id:pid,p}} }
+  if(!nearest || dmin>40){ appendChat('Système','Aucun joueur à portée. Rapproche-toi (<40px).'); return; }
+  // kill
+  appendChat('Système', localPlayer.nick+' tente de tuer '+roomState.players[nearest.id].nick);
+  sendRoomMessage('kill',{target:nearest.id,by:local.id,byNick:localPlayer.nick});
+}
+
+function reportBody(){ if(!local.room || !roomState) return; // check if there's a body near
+  if(!roomState.lastBody){ appendChat('Système','Il n\'y a pas de corps à signaler.'); return; }
+  const b = roomState.lastBody; const dist = Math.hypot(local.x-b.x, local.y-b.y); if(dist>60){ appendChat('Système','Tu es trop loin du corps pour le signaler.'); return; }
+  sendRoomMessage('report',{reporter:local.id,body:b}); appendChat('Système',local.nick+' a signalé un corps. Réunion !');
+}
+
+// Meetings & voting
+meetBtn.onclick = ()=>{ if(!roomState) return; sendRoomMessage('report',{reporter:local.id,body:{x:local.x,y:local.y}}); }
+
+function renderVotePanel(){ votePanel.innerHTML=''; if(!roomState || roomState.phase!=='discussion') return; const reported = roomState.reported;
+  const title = document.createElement('div'); title.innerHTML='<strong>Réunion — Discussion</strong>'; votePanel.appendChild(title);
+  const list = document.createElement('div'); for(const pid in roomState.players){ const p = roomState.players[pid]; const btn = document.createElement('button'); btn.innerText = p.nick + (p.alive? '':' (mort)'); btn.disabled = !p.alive; btn.onclick = ()=>{ sendRoomMessage('vote',{voter:local.id,vote:pid}); roomState.votes = roomState.votes || {}; roomState.votes[local.id]=pid; checkVotes(); }; list.appendChild(btn); } votePanel.appendChild(list);
+}
+
+function checkVotes(){ // if everyone voted, tally
+  const votes = roomState.votes || {}; const totalAlive = Object.values(roomState.players).filter(p=>p.alive).length; if(Object.keys(votes).length < totalAlive) return; // wait
+  const tally = {}; for(const v of Object.values(votes)){ tally[v] = (tally[v]||0)+1; }
+  // find max
+  let max=0, maxId=null; for(const k in tally){ if(tally[k]>max){max=tally[k];maxId=k} }
+  // simple majority requirement
+  if(max>=(Math.floor(totalAlive/2)+1)){ sendRoomMessage('eject',maxId); } else { appendChat('Système','Aucune majorité — personne n\'a été expulsé.'); roomState.phase='explore'; renderRoom(); }
+}
+
+// when roomState changes, re-render certain parts
+const observerInterval = setInterval(()=>{ if(roomState){ // ensure local reads their role privately
+  const me = roomState.players && roomState.players[local.id]; if(me){ local.role = me.role; local.team = me.team; local.alive = me.alive; playerRoleEl.innerText = 'Rôle: ' + (local.role||'—'); }
+  renderRoom(); renderVotePanel(); } },500);
+
+// helpers
+function escapeHtml(t){ if(!t) return ''; return t.replace(/&/g,'&amp;').replace(/</g,'&lt;'); }
+
+// initial help message
+appendChat('Système','Prototype démarré. Crée une partie puis ouvre plusieurs onglets (même navigateur) pour simuler des joueurs.');
+</script>
+</body>
+</html>
